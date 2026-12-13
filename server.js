@@ -1,23 +1,88 @@
 const http = require('http');
+const fs = require('fs');
+const path = require('path');
 const { WebSocketServer } = require('ws');
 
 const PORT = process.env.PORT || 3000;
+const LB_FILE = path.join(__dirname, 'leaderboard.json');
+let leaderboard = [];
+try {
+  if (fs.existsSync(LB_FILE)) {
+    const parsed = JSON.parse(fs.readFileSync(LB_FILE, 'utf8'));
+    if (Array.isArray(parsed)) leaderboard = parsed;
+  }
+} catch (_) {}
+
+function saveLeaderboardFile() {
+  fs.writeFile(LB_FILE, JSON.stringify(leaderboard.slice(0, 200), null, 2), () => {});
+}
 
 const server = http.createServer((req, res) => {
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+  if (req.method === 'OPTIONS') {
+    res.writeHead(204);
+    res.end();
+    return;
+  }
   if (req.url === '/health') {
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ ok: true, rooms: rooms.size, onlineQueues: Object.fromEntries(Object.entries(publicQueues).map(([k, v]) => [k, v.length])) }));
+    return;
+  }
+  if (req.url === '/leaderboard' && req.method === 'GET') {
+    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+    const sorted = [...leaderboard].sort((a, b) => (b.wins - a.wins) || ((b.updatedAt || 0) - (a.updatedAt || 0)));
+    res.end(JSON.stringify(sorted.slice(0, 100)));
+    return;
+  }
+  if (req.url === '/leaderboard' && req.method === 'POST') {
+    let body = '';
+    req.on('data', chunk => { if (body.length < 4096) body += chunk; });
+    req.on('end', () => {
+      try {
+        const data = JSON.parse(body || '{}');
+        const code = String(data.code || '').trim().slice(0, 24);
+        const name = String(data.name || '').trim().slice(0, 32);
+        const wins = Math.max(0, Number(data.wins) || 0);
+        const norm = name.replace(/\s+/g, ' ').toLowerCase();
+        const dup = leaderboard.find(x => x.code !== code && String(x.name || '').trim().replace(/\s+/g, ' ').toLowerCase() === norm);
+        if (dup) {
+          res.writeHead(409, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, duplicate: true }));
+          return;
+        }
+        if (code && name) {
+          const idx = leaderboard.findIndex(x => x.code === code);
+          if (idx >= 0) {
+            leaderboard[idx].name = name;
+            leaderboard[idx].wins = Math.max(Number(leaderboard[idx].wins) || 0, wins);
+            leaderboard[idx].updatedAt = Date.now();
+          } else {
+            leaderboard.push({ code, name, wins, updatedAt: Date.now() });
+          }
+          saveLeaderboardFile();
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true }));
+      } catch (_) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false }));
+      }
+    });
     return;
   }
   res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
   res.end('Fracture Arena Multiplayer Server is running!');
 });
 
-const wss = new WebSocketServer({ server });
+const wss = new WebSocketServer({ server, perMessageDeflate: false });
 
 // rooms: Map<roomCode, { code, isPublic, modeSize, difficulty, hostWs, clients: Map<slotId, ws> }>
 const rooms = new Map();
 const publicQueues = { 1: [], 2: [], 3: [], 4: [] };
+const presenceMap = new Map();
 
 function genCode() {
   const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -27,6 +92,7 @@ function genCode() {
 }
 
 function getSlotOrder(modeSize, isPublic) {
+  if (modeSize === 4) return ['ffa1', 'ffa2', 'ffa3', 'ffa4'];
   const order = [];
   if (isPublic) {
     for (let i = 0; i < modeSize; i++) {
@@ -55,7 +121,7 @@ function broadcastRoom(room, data, excludeWs = null) {
 
 function broadcastLobbySync(room) {
   const realCount = 1 + room.clients.size;
-  const requiredCount = room.isPublic ? room.modeSize * 2 : 2;
+  const requiredCount = room.isPublic ? (room.modeSize === 4 ? 5 : room.modeSize * 2) : 2;
   const payload = {
     type: 'lobby_sync',
     modeSize: room.modeSize,
@@ -68,6 +134,9 @@ function broadcastLobbySync(room) {
 }
 
 function cleanupClient(ws) {
+  if (ws._playerCode && presenceMap.get(ws._playerCode) === ws) {
+    presenceMap.delete(ws._playerCode);
+  }
   // Remove from public queues
   for (const m of [1, 2, 3, 4]) {
     publicQueues[m] = publicQueues[m].filter(item => item.ws !== ws);
@@ -90,12 +159,58 @@ function cleanupClient(ws) {
 
 wss.on('connection', ws => {
   ws.isAlive = true;
+  if (ws._socket && typeof ws._socket.setNoDelay === 'function') {
+    try { ws._socket.setNoDelay(true); } catch (_) {}
+  }
   ws.on('pong', () => { ws.isAlive = true; });
 
   ws.on('message', raw => {
     let msg;
     try { msg = JSON.parse(raw.toString()); } catch (_) { return; }
     if (!msg || !msg.type) return;
+
+    if (msg.type === 'register_presence') {
+      const pCode = String(msg.code || '').toUpperCase().trim().slice(0, 24);
+      if (pCode) {
+        ws._playerCode = pCode;
+        presenceMap.set(pCode, ws);
+      }
+      return;
+    }
+
+    if (msg.type === 'party_invite') {
+      const toCode = String(msg.toCode || '').toUpperCase().trim().slice(0, 24);
+      const targetWs = presenceMap.get(toCode);
+      if (targetWs && targetWs.readyState === 1) {
+        safeSend(targetWs, {
+          type: 'party_invite',
+          fromCode: String(msg.fromCode || '').slice(0, 24),
+          fromName: String(msg.fromName || 'لاعب').slice(0, 32),
+          roomCode: String(msg.roomCode || '').toUpperCase().trim().slice(0, 16),
+          modeSize: Number(msg.modeSize) || 3,
+          playMode: String(msg.playMode || 'private')
+        });
+        safeSend(ws, { type: 'invite_status', ok: true, toCode });
+      } else {
+        safeSend(ws, { type: 'invite_status', ok: false, toCode });
+      }
+      return;
+    }
+
+    if (msg.type === 'kick_guest') {
+      const room = rooms.get(ws._roomCode);
+      if (!room || room.hostWs !== ws || !msg.slotId) return;
+      const gWs = room.clients.get(msg.slotId);
+      if (gWs) {
+        safeSend(gWs, { type: 'kicked' });
+        gWs._roomCode = null;
+        gWs._slotId = null;
+        room.clients.delete(msg.slotId);
+        safeSend(room.hostWs, { type: 'guest_left', slotId: msg.slotId });
+        broadcastLobbySync(room);
+      }
+      return;
+    }
 
     if (msg.type === 'create_private') {
       cleanupClient(ws);
@@ -207,7 +322,11 @@ wss.on('connection', ws => {
         }
         broadcastRoom(room, msg.payload, ws);
       } else {
-        safeSend(room.hostWs, { ...msg.payload, slotId: ws._slotId });
+        if (msg.payload && msg.payload.type === 'lobby_chat') {
+          broadcastRoom(room, { ...msg.payload, slotId: ws._slotId }, ws);
+        } else {
+          safeSend(room.hostWs, { ...msg.payload, slotId: ws._slotId });
+        }
       }
     }
   });
