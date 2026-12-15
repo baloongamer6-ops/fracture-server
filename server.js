@@ -1,4 +1,6 @@
 const http = require('http');
+const https = require('https');
+const crypto = require('crypto');
 const express = require('express');
 const cors = require('cors');
 const { WebSocketServer } = require('ws');
@@ -18,11 +20,13 @@ function loadData() {
       return {
         leaderboard: Array.isArray(parsed.leaderboard) ? parsed.leaderboard : [],
         friendRequests: Array.isArray(parsed.friendRequests) ? parsed.friendRequests : [],
-        friendships: Array.isArray(parsed.friendships) ? parsed.friendships : []
+        friendships: Array.isArray(parsed.friendships) ? parsed.friendships : [],
+        googleAccounts: Array.isArray(parsed.googleAccounts) ? parsed.googleAccounts : [],
+        passwordAccounts: Array.isArray(parsed.passwordAccounts) ? parsed.passwordAccounts : []
       };
     }
   } catch (_) {}
-  return { leaderboard: [], friendRequests: [], friendships: [] };
+  return { leaderboard: [], friendRequests: [], friendships: [], googleAccounts: [], passwordAccounts: [] };
 }
 
 let db = loadData();
@@ -41,6 +45,170 @@ function getPlayerName(code, fallback = 'لاعب') {
   const found = db.leaderboard.find(x => normCode(x.code) === c);
   return (found && found.name) || fallback;
 }
+
+const GOOGLE_CLIENT_ID = '745096702458-ha3osjaciua0k11qbra4ve5tpif0ji0g.apps.googleusercontent.com';
+
+function verifyGoogleIdToken(idToken) {
+  return new Promise((resolve, reject) => {
+    const url = 'https://oauth2.googleapis.com/tokeninfo?id_token=' + encodeURIComponent(idToken);
+    https.get(url, (resp) => {
+      let raw = '';
+      resp.on('data', chunk => raw += chunk);
+      resp.on('end', () => {
+        try {
+          const data = JSON.parse(raw);
+          if (resp.statusCode !== 200 || !data.sub) return reject(new Error('Invalid Google token'));
+          if (data.aud !== GOOGLE_CLIENT_ID) return reject(new Error('Client ID mismatch'));
+          resolve(data);
+        } catch (e) {
+          reject(e);
+        }
+      });
+    }).on('error', reject);
+  });
+}
+
+// PWA static assets
+app.get('/manifest.json', (_req, res) => res.sendFile(path.join(__dirname, 'manifest.json')));
+app.get('/sw.js', (_req, res) => {
+  res.setHeader('Content-Type', 'application/javascript');
+  res.sendFile(path.join(__dirname, 'sw.js'));
+});
+app.get('/icon-192.png', (_req, res) => res.sendFile(path.join(__dirname, 'icon-192.png')));
+app.get('/icon-512.png', (_req, res) => res.sendFile(path.join(__dirname, 'icon-512.png')));
+
+// Serve the game HTML directly at /
+app.get('/', (_req, res) => {
+  const idx = path.join(__dirname, 'index.html');
+  const game = path.join(__dirname, 'fracture_arena.html');
+  if (fs.existsSync(game)) return res.sendFile(game);
+  if (fs.existsSync(idx)) return res.sendFile(idx);
+  res.status(200).send('Fracture Arena Server is running.');
+});
+
+// Google Sign-In verification & cloud account sync
+app.post('/auth/google', async (req, res) => {
+  try {
+    const idToken = String((req.body && req.body.idToken) || '').trim();
+    const localProfile = (req.body && req.body.profile && typeof req.body.profile === 'object') ? req.body.profile : null;
+    if (!idToken) return res.status(400).json({ ok: false, error: 'Missing idToken' });
+    const info = await verifyGoogleIdToken(idToken);
+    const sub = String(info.sub);
+    let acc = db.googleAccounts.find(a => a.sub === sub);
+    if (!acc) {
+      acc = {
+        sub,
+        email: String(info.email || ''),
+        name: String(info.name || ''),
+        picture: String(info.picture || ''),
+        profile: localProfile || null,
+        createdAt: Date.now(),
+        updatedAt: Date.now()
+      };
+      db.googleAccounts.push(acc);
+      saveData();
+      return res.json({ ok: true, isNew: true, email: acc.email, name: acc.name, picture: acc.picture, sub: acc.sub, profile: acc.profile });
+    }
+    acc.email = String(info.email || acc.email || '');
+    acc.name = String(info.name || acc.name || '');
+    acc.picture = String(info.picture || acc.picture || '');
+    acc.updatedAt = Date.now();
+    if (!acc.profile && localProfile) acc.profile = localProfile;
+    saveData();
+    return res.json({ ok: true, isNew: false, email: acc.email, name: acc.name, picture: acc.picture, sub: acc.sub, profile: acc.profile });
+  } catch (err) {
+    return res.status(401).json({ ok: false, error: err && err.message ? err.message : 'Auth failed' });
+  }
+});
+
+function hashPassword(password, salt) {
+  return crypto.scryptSync(String(password), String(salt), 64).toString('hex');
+}
+
+function verifyPassword(password, salt, expectedHex) {
+  try {
+    const derived = crypto.scryptSync(String(password), String(salt), 64);
+    const expected = Buffer.from(String(expectedHex || ''), 'hex');
+    if (derived.length !== expected.length) return false;
+    return crypto.timingSafeEqual(derived, expected);
+  } catch (_) {
+    return false;
+  }
+}
+
+// Username + Password registration & login
+app.post('/auth/register', (req, res) => {
+  const username = String((req.body && req.body.username) || '').trim().slice(0, 24);
+  const password = String((req.body && req.body.password) || '');
+  const localProfile = (req.body && req.body.profile && typeof req.body.profile === 'object') ? req.body.profile : null;
+  if (username.length < 2) return res.status(400).json({ ok: false, error: 'الاسم يجب أن يكون حرفين على الأقل' });
+  if (password.length < 4) return res.status(400).json({ ok: false, error: 'كلمة السر يجب أن تكون 4 أحرف على الأقل' });
+  const usernameKey = username.toLowerCase();
+  if (db.passwordAccounts.some(a => a.usernameKey === usernameKey)) {
+    return res.status(409).json({ ok: false, error: 'هذا الاسم مسجل مسبقاً — اضغط دخول أو اختر اسماً آخر' });
+  }
+  const salt = crypto.randomBytes(16).toString('hex');
+  const hash = hashPassword(password, salt);
+  const sessionToken = crypto.randomBytes(24).toString('hex');
+  const acc = {
+    usernameKey,
+    username,
+    salt,
+    hash,
+    sessionToken,
+    profile: localProfile || null,
+    createdAt: Date.now(),
+    updatedAt: Date.now()
+  };
+  db.passwordAccounts.push(acc);
+  saveData();
+  return res.json({ ok: true, username: acc.username, sessionToken, profile: acc.profile });
+});
+
+app.post('/auth/login', (req, res) => {
+  const username = String((req.body && req.body.username) || '').trim().slice(0, 24);
+  const password = String((req.body && req.body.password) || '');
+  if (!username || !password) return res.status(400).json({ ok: false, error: 'أدخل الاسم وكلمة السر' });
+  const usernameKey = username.toLowerCase();
+  const acc = db.passwordAccounts.find(a => a.usernameKey === usernameKey);
+  if (!acc || !verifyPassword(password, acc.salt, acc.hash)) {
+    return res.status(401).json({ ok: false, error: 'الاسم أو كلمة السر غير صحيحة' });
+  }
+  if (!acc.sessionToken) {
+    acc.sessionToken = crypto.randomBytes(24).toString('hex');
+    saveData();
+  }
+  return res.json({ ok: true, username: acc.username, sessionToken: acc.sessionToken, profile: acc.profile });
+});
+
+app.post('/profile/cloud-save', (req, res) => {
+  const sub = String((req.body && req.body.sub) || '').trim();
+  const username = String((req.body && req.body.username) || '').trim().toLowerCase();
+  const sessionToken = String((req.body && req.body.sessionToken) || '').trim();
+  const prof = req.body && req.body.profile;
+  if (!prof || typeof prof !== 'object') return res.status(400).json({ ok: false });
+
+  let saved = false;
+  if (sub) {
+    const gAcc = db.googleAccounts.find(a => a.sub === sub);
+    if (gAcc) {
+      gAcc.profile = prof;
+      gAcc.updatedAt = Date.now();
+      saved = true;
+    }
+  }
+  if (username && sessionToken) {
+    const pAcc = db.passwordAccounts.find(a => a.usernameKey === username && a.sessionToken === sessionToken);
+    if (pAcc) {
+      pAcc.profile = prof;
+      pAcc.updatedAt = Date.now();
+      saved = true;
+    }
+  }
+  if (!saved) return res.status(404).json({ ok: false });
+  saveData();
+  res.json({ ok: true });
+});
 
 // Health check
 app.get('/health', (_req, res) => {
